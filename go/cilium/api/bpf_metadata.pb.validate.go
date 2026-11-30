@@ -204,8 +204,22 @@ func (m *BpfMetadata) validate(all bool) error {
 		}
 	}
 
+	// no validation rules for NetworkNamespace
+
+	// no validation rules for WorkloadIp
+
+	// no validation rules for WorkloadIdentity
+
 	if m.OriginalSourceSoLingerTime != nil {
 		// no validation rules for OriginalSourceSoLingerTime
+	}
+
+	if m.UpstreamSocketMark != nil {
+		// no validation rules for UpstreamSocketMark
+	}
+
+	if m.ListenerSocketMark != nil {
+		// no validation rules for ListenerSocketMark
 	}
 
 	if len(errors) > 0 {

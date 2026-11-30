@@ -79,6 +79,7 @@ COPY . ./
 ARG V
 ARG BAZEL_BUILD_OPTS
 ARG BAZEL_TEST_OPTS
+ARG BAZEL_TEST_TARGETS="//tests/... @envoy//test/integration:tcp_proxy_integration_test"
 ARG DEBUG
 ARG BUILDARCH
 ARG TARGETARCH
@@ -87,7 +88,7 @@ ENV TARGETARCH=$TARGETARCH
 
 RUN --mount=mode=0777,uid=1337,gid=1337,target=/cilium/proxy/.cache,type=cache,id=$TARGETARCH,sharing=private if [ -n "$NO_CACHE" ]; then rm -rf /cilium/proxy/.cache/*; fi
 RUN --mount=mode=0777,uid=1337,gid=1337,target=/cilium/proxy/.cache,type=cache,id=$TARGETARCH,sharing=private \
-    --mount=target=/tmp/bazel-cache,source=/tmp/bazel-cache,from=archive-cache,rw \
+    --mount=type=cache,target=/tmp/bazel-cache,source=/tmp/bazel-cache,from=archive-cache,id=core-mod-test-disk-$TARGETARCH,sharing=locked,uid=1337,gid=1337 \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
       if [ "$TARGETARCH" = "amd64" ]; then \
         # Allow running x86_64 test binaries via qemu \
@@ -100,7 +101,7 @@ RUN --mount=mode=0777,uid=1337,gid=1337,target=/cilium/proxy/.cache,type=cache,i
         ln -s /usr/aarch64-linux-gnu/lib /usr/cilium-cross-compat/lib; \
       fi; \
     fi && \
-    BAZEL_BUILD_OPTS="${BAZEL_BUILD_OPTS} --disk_cache=/tmp/bazel-cache" BAZEL_TEST_OPTS="${BAZEL_TEST_OPTS}" PKG_BUILD=1 V=$V DEBUG=$DEBUG make envoy-tests && \
+    BAZEL_BUILD_OPTS="${BAZEL_BUILD_OPTS} --disk_cache=/tmp/bazel-cache" BAZEL_TEST_OPTS="${BAZEL_TEST_OPTS}" BAZEL_TEST_TARGETS="${BAZEL_TEST_TARGETS}" PKG_BUILD=1 V=$V DEBUG=$DEBUG make envoy-tests && \
     cp -Lr /cilium/proxy/bazel-testlogs testlogs
 
 FROM scratch AS empty-builder-archive

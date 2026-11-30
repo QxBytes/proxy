@@ -174,6 +174,11 @@ public:
   std::chrono::milliseconds ipcache_entry_ttl_;
   Random::RandomGenerator& random_;
   envoy::config::core::v3::ConfigSource config_source_;
+  std::string network_namespace_;
+  Network::Address::InstanceConstSharedPtr workload_address_;
+  uint32_t workload_identity_;
+  uint32_t upstream_socket_mark_;
+  uint32_t listener_socket_mark_;
 
   std::shared_ptr<Cilium::NetworkPolicyMap> npmap_;
   Cilium::CtMapSharedPtr ct_maps_;

@@ -67,18 +67,22 @@ envoy_cc_library(
     srcs = [
         "socket_option_cilium_mark.cc",
         "socket_option_ip_transparent.cc",
+        "socket_option_netns.cc",
         "socket_option_source_address.cc",
     ],
     hdrs = [
         "socket_option_cilium_mark.h",
         "socket_option_ip_transparent.h",
+        "socket_option_netns.h",
         "socket_option_source_address.h",
     ],
     deps = [
         "privileged_service_client_lib",
         "//cilium:filter_state_lib",
+        "@envoy//source/common/common:assert_lib",
         "@envoy//source/common/common:hex_lib",
         "@envoy//source/common/network:address_lib",
+        "@envoy//source/common/network:default_socket_interface_lib",
     ],
 )
 

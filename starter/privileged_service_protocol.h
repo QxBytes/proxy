@@ -61,6 +61,7 @@ using MessageType = enum {
   TypeBpfOpenRequest = 3,
   TypeBpfLookupRequest = 4,
   TypeSetSockOpt32Request = 5,
+  TypeNetnsSocketRequest = 6,
 };
 
 // Common message header
@@ -127,6 +128,17 @@ struct SetSockOptRequest {
   int level_;
   int optname_;
   uint32_t optval_;
+};
+
+// The path is not NUL terminated on the wire. Only TCP/IP sockets are supported.
+struct NetnsSocketRequest {
+  NetnsSocketRequest(int domain, uint32_t mark)
+      : hdr_(TypeNetnsSocketRequest), domain_(domain), mark_(mark) {}
+
+  struct MessageHeader hdr_;
+  int domain_;
+  uint32_t mark_;
+  char path_[];
 };
 
 // Protocol implements the logic for communicating with the privileged service.

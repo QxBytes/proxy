@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "envoy/api/os_sys_calls_common.h"
 
@@ -46,6 +47,9 @@ public:
   // Set a socket option
   Envoy::Api::SysCallIntResult setsockopt(int sockfd, int level, int optname, const void* optval,
                                           socklen_t optlen);
+
+  Envoy::Api::SysCallIntResult socketInNamespace(const std::string& path, int domain,
+                                                 uint32_t mark);
 
 protected:
   // Read-only bpf syscalls

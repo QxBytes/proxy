@@ -87,4 +87,20 @@ message BpfMetadata {
   // Configuration for the source of Cilium xDS updates.
   // Used for all cilium-specific xDS protocol, e.g., NPHDS, NPDS, and Secrets (SDS) therein.
   envoy.config.core.v3.ConfigSource cilium_config_source = 16;
+
+  // Experimental plaintext workload interception. Empty preserves the host-network datapath.
+  // Absolute, workload-unique network namespace path visible to the privileged starter.
+  // Requires CAP_SYS_ADMIN in the starter and the maintained Envoy socket-creation patch.
+  // Listener socket_address.network_namespace_filepath must contain the same path,
+  // so Envoy also isolates listener collision detection, reuse and draining by namespace.
+  string network_namespace = 17;
+
+  // Local endpoint whose existing NPDS policy is enforced. Required with network_namespace.
+  string workload_ip = 18;
+  uint32 workload_identity = 19;
+
+  // Explicit marks for workload-namespace sockets. Both are required in namespace mode;
+  // there are deliberately no ztunnel bypass-mark defaults.
+  optional uint32 upstream_socket_mark = 20;
+  optional uint32 listener_socket_mark = 21;
 }

@@ -59,6 +59,7 @@ public:
   // If hasHttpRules() returns false, then HTTP policy enforcement can be skipped,
   // given that Network layer policy has already been enforced.
   bool hasHttpRules() const { return has_http_rules_; }
+  bool requiresHttp(uint16_t proxy_id, uint32_t remote_id, absl::string_view sni) const;
 
   // useProxylib returns true if a proxylib parser should be used.
   // 'l7_proto' is set to the parser name in that case.

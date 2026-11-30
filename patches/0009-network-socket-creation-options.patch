@@ -1,0 +1,124 @@
+From: Cilium Authors
+Subject: [PATCH] network: allow socket options to supply a newly created socket
+
+PREBIND runs after ConnectionImpl has registered the upstream file event.
+Allow an option to supply an IoHandle before construction instead of replacing
+an existing, potentially registered socket. A claimed creation returning null
+is a failure, never a request to fall back to the host namespace.
+
+diff --git a/envoy/network/socket.h b/envoy/network/socket.h
+--- a/envoy/network/socket.h
++++ b/envoy/network/socket.h
+@@ -516,6 +516,13 @@ public:
+   public:
+     virtual ~Option() = default;
+ 
++    // A disengaged result leaves creation to Envoy. An engaged null pointer
++    // reports a failed creation and must not fall back to another namespace.
++    virtual std::optional<IoHandlePtr>
++    createSocket(Socket::Type, const Address::InstanceConstSharedPtr&) const {
++      return std::nullopt;
++    }
++
+     /**
+      * @param socket the socket on which to apply options.
+      * @param state the current state of the socket. Significant for options that can only be
+diff --git a/source/common/network/socket_impl.h b/source/common/network/socket_impl.h
+--- a/source/common/network/socket_impl.h
++++ b/source/common/network/socket_impl.h
+@@ -130,5 +130,20 @@ public:
+              const SocketCreationOptions& options);
+ 
++  static IoHandlePtr createIoHandle(Socket::Type type,
++                                   const Address::InstanceConstSharedPtr& address,
++                                   const Socket::OptionsSharedPtr& options,
++                                   const SocketCreationOptions& creation_options = {}) {
++    if (options) {
++      for (const auto& option : *options) {
++        auto handle = option->createSocket(type, address);
++        if (handle.has_value()) {
++          return std::move(*handle);
++        }
++      }
++    }
++    return ioHandleForAddr(type, address, creation_options);
++  }
++
+   // Network::Socket
+   ConnectionInfoSetter& connectionInfoProvider() override { return *connection_info_provider_; }
+   const ConnectionInfoProvider& connectionInfoProvider() const override {
+diff --git a/source/common/network/connection_socket_impl.h b/source/common/network/connection_socket_impl.h
+--- a/source/common/network/connection_socket_impl.h
++++ b/source/common/network/connection_socket_impl.h
+@@ -92,6 +92,6 @@ public:
+   ClientSocketImpl(const Address::InstanceConstSharedPtr& remote_address,
+                    const OptionsSharedPtr& options)
+-      : ConnectionSocketImpl(Network::ioHandleForAddr(Socket::Type::Stream, remote_address, {}),
++      : ConnectionSocketImpl(createIoHandle(Socket::Type::Stream, remote_address, options),
+                              nullptr, remote_address) {
+     if (options) {
+       addOptions(options);
+diff --git a/source/common/listener_manager/listener_manager_impl.cc b/source/common/listener_manager/listener_manager_impl.cc
+--- a/source/common/listener_manager/listener_manager_impl.cc
++++ b/source/common/listener_manager/listener_manager_impl.cc
+@@ -289,6 +289,24 @@ absl::StatusOr<Network::SocketSharedPtr> ProdListenerComponentFactory::createListenSocket(
+     const Network::Socket::OptionsSharedPtr& options, BindType bind_type,
+     const Network::SocketCreationOptions& creation_options, uint32_t worker_index) {
+ 
++  // Delegate before native namespace switching: a privileged helper can supply
++  // the socket without requiring setns capabilities in the Envoy process.
++  if (options && bind_type != BindType::NoBind) {
++    for (const auto& option : *options) {
++      auto handle = option->createSocket(socket_type, address);
++      if (handle.has_value()) {
++        if (!*handle) {
++          return absl::InvalidArgumentError("delegated listen socket creation failed");
++        }
++        if (socket_type != Network::Socket::Type::Stream) {
++          return absl::InvalidArgumentError("delegated listen socket requires TCP");
++        }
++        return std::make_shared<Network::TcpListenSocket>(
++            std::move(*handle), address, options, std::nullopt, true);
++      }
++    }
++  }
++
+ #if defined(__linux__)
+   auto netns = address->networkNamespace();
+   if (netns.has_value()) {
+diff --git a/source/common/network/connection_impl.cc b/source/common/network/connection_impl.cc
+--- a/source/common/network/connection_impl.cc
++++ b/source/common/network/connection_impl.cc
+@@ -86,4 +86,4 @@
+   if (!socket_->isOpen()) {
+-    IS_ENVOY_BUG("Client socket failure");
++    ENVOY_CONN_LOG(error, "Client socket failure", *this);
+     return;
+   }
+@@ -1175,3 +1175,8 @@
+ void ClientConnectionImpl::connect() {
++  if (!socket_->isOpen()) {
++    // Construction already posted the socket-creation failure to the dispatcher.
++    return;
++  }
++
+   ENVOY_CONN_LOG_EVENT(debug, "client_connection", "connecting to {}", *this,
+                        socket_->connectionInfoProvider().remoteAddress()->asString());
+diff --git a/test/common/network/connection_impl_test.cc b/test/common/network/connection_impl_test.cc
+--- a/test/common/network/connection_impl_test.cc
++++ b/test/common/network/connection_impl_test.cc
+@@ -132,11 +132,11 @@
+   IoHandlePtr io_handle = std::make_unique<Network::Test::IoSocketHandlePlatformImpl>();
+   StreamInfo::StreamInfoImpl stream_info(dispatcher->timeSource(), nullptr,
+                                          StreamInfo::FilterState::LifeSpan::Connection);
+-  EXPECT_ENVOY_BUG(
++  EXPECT_LOG_CONTAINS(
++      "error", "Client socket failure",
+       ConnectionImpl(*dispatcher,
+                      std::make_unique<ConnectionSocketImpl>(std::move(io_handle), nullptr, nullptr),
+-                     Network::Test::createRawBufferSocket(), stream_info, false),
+-      "Client socket failure");
++                     Network::Test::createRawBufferSocket(), stream_info, false));
+ }
+ 
+ class TestClientConnectionImpl : public Network::ClientConnectionImpl {

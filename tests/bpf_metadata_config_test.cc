@@ -4,9 +4,14 @@
 #include <gtest/gtest.h>
 #include <spdlog/common.h>
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,9 +27,13 @@
 #include "source/common/common/base_logger.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/statusor.h"
+#include "source/common/config/utility.h"
 #include "source/common/init/watcher_impl.h"
 #include "source/common/network/address_impl.h"
+#include "source/common/network/connection_socket_impl.h"
 #include "source/common/network/socket_impl.h"
+#include "source/common/protobuf/message_validator_impl.h"
+#include "source/common/router/string_accessor_impl.h"
 #include "source/common/stats/isolated_store_impl.h"
 
 #include "test/mocks/filesystem/mocks.h"
@@ -40,7 +49,9 @@
 #include "cilium/accesslog.h"
 #include "cilium/api/bpf_metadata.pb.h"
 #include "cilium/bpf_metadata.h"
+#include "cilium/socket_option_netns.h"
 #include "tests/bpf_metadata.h"
+#include "tests/cilium_test_peer.h"
 
 using testing::Mock;
 using testing::NiceMock;
@@ -49,6 +60,32 @@ using testing::ReturnRef;
 namespace Envoy {
 namespace Cilium {
 namespace {
+
+TEST(NamespaceSocketCreationTest, UpstreamPoolsSeparateNamespacesAndMarks) {
+  std::vector<uint8_t> first, same, other_namespace, other_mark, other_identity;
+  NetnsSocketOption("/var/run/netns/one", 0x222, 123).hashKey(first);
+  NetnsSocketOption("/var/run/netns/one", 0x222, 123).hashKey(same);
+  NetnsSocketOption("/var/run/netns/two", 0x222, 123).hashKey(other_namespace);
+  NetnsSocketOption("/var/run/netns/one", 0x333, 123).hashKey(other_mark);
+  NetnsSocketOption("/var/run/netns/one", 0x222, 456).hashKey(other_identity);
+  EXPECT_EQ(first, same);
+  EXPECT_NE(first, other_namespace);
+  EXPECT_NE(first, other_mark);
+  EXPECT_NE(first, other_identity);
+}
+
+TEST(NamespaceSocketCreationTest, ListenerRequiresMatchingNamespaceAddress) {
+  const NetnsSocketOption option("/var/run/netns/one", 0, 111, true);
+  for (const auto& address : {
+           std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 15002),
+           std::make_shared<Network::Address::Ipv4Instance>(
+               "127.0.0.1", 15002, nullptr, "/var/run/netns/two"),
+       }) {
+    auto handle = option.createSocket(Network::Socket::Type::Stream, address);
+    ASSERT_TRUE(handle.has_value());
+    EXPECT_EQ(*handle, nullptr);
+  }
+}
 
 // Test Cilium::BpfMetadata::Config filter config
 // (NOT Cilium::BpfMetadata::TestConfig)
@@ -203,6 +240,14 @@ resources:
     Init::WatcherImpl watcher("metadata test", []() {});
     context_.initManager().initialize(watcher);
 
+    if (config.use_nphds()) {
+      // Keep the loaded file fixtures when Config attaches to the shared xDS maps.
+      const auto& source = config.has_cilium_config_source() ? config.cilium_config_source()
+                                                             : Cilium::CILIUM_XDS_API_CONFIG;
+      CiliumTestPeer::setConfigSource(*hostmap, source);
+      CiliumTestPeer::setConfigSource(*npmap, source);
+    }
+
     config_ = std::make_shared<Cilium::BpfMetadata::Config>(config, context_);
     config_->hosts_ = hostmap;
     config_->npmap_ = npmap;
@@ -225,6 +270,29 @@ resources:
   std::list<Init::TargetHandlePtr> target_handles_;
 };
 
+class NamespaceMetadataConfigTest : public MetadataConfigTest {
+protected:
+  NamespaceMetadataConfigTest() {
+    ON_CALL(socket_, addressType()).WillByDefault(testing::Return(Network::Address::Type::Ip));
+    ON_CALL(socket_, ipVersion()).WillByDefault(testing::Return(Network::Address::IpVersion::v4));
+    // TPROXY has no NAT original-destination option; NAT tests explicitly override this.
+    ON_CALL(socket_, getSocketOption(_, _, _, _))
+        .WillByDefault(testing::Return(Api::SysCallIntResult{-1, ENOPROTOOPT}));
+  }
+
+  static ::cilium::BpfMetadata namespaceConfig(bool ingress = true) {
+    ::cilium::BpfMetadata config;
+    config.set_network_namespace("/var/run/netns/workload");
+    config.set_workload_ip(ingress ? "10.2.2.2" : "10.1.1.1");
+    config.set_workload_identity(ingress ? 222 : 111);
+    config.set_upstream_socket_mark(0x222);
+    config.set_listener_socket_mark(0);
+    config.set_use_nphds(true);
+    config.set_is_ingress(ingress);
+    return config;
+  }
+};
+
 TEST_F(MetadataConfigTest, NpdsConfigSupported) {
   ::cilium::BpfMetadata config{};
   config.mutable_cilium_config_source()->mutable_api_config_source()->set_api_type(
@@ -237,6 +305,158 @@ TEST_F(MetadataConfigTest, EmptyConfig) {
   ::cilium::BpfMetadata config{};
 
   EXPECT_NO_THROW(initialize(config));
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceConfigurationUsesDefaultListenerManager) {
+  EXPECT_NO_THROW(initialize(namespaceConfig()));
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceRequiresCompleteExplicitConfiguration) {
+  const std::vector<std::pair<std::string, std::function<void(::cilium::BpfMetadata&)>>> invalid = {
+      {"relative path", [](auto& c) { c.set_network_namespace("workload"); }},
+      {"embedded NUL", [](auto& c) { c.set_network_namespace(std::string("/netns\0bad", 10)); }},
+      {"missing IP", [](auto& c) { c.clear_workload_ip(); }},
+      {"invalid IP", [](auto& c) { c.set_workload_ip("not-an-ip"); }},
+      {"missing identity", [](auto& c) { c.clear_workload_identity(); }},
+      {"missing upstream mark", [](auto& c) { c.clear_upstream_socket_mark(); }},
+      {"missing listener mark", [](auto& c) { c.clear_listener_socket_mark(); }},
+      {"missing identity source", [](auto& c) { c.set_use_nphds(false); }},
+      {"L7LB", [](auto& c) { c.set_is_l7lb(true); }},
+      {"original source", [](auto& c) { c.set_use_original_source_address(true); }},
+      {"IPv4 source", [](auto& c) { c.set_ipv4_source_address("127.0.0.1"); }},
+      {"IPv6 source", [](auto& c) { c.set_ipv6_source_address("::1"); }},
+  };
+  for (const auto& test : invalid) {
+    SCOPED_TRACE(test.first);
+    auto config = namespaceConfig();
+    test.second(config);
+    EXPECT_THROW_WITH_MESSAGE(
+        static_cast<void>(std::make_shared<Cilium::BpfMetadata::Config>(config, context_)),
+        EnvoyException,
+        "cilium.bpf_metadata: namespace mode requires an absolute namespace path, "
+        "workload IP/identity, explicit socket marks and an identity/policy "
+        "source; L7LB and configured source binding are not supported");
+  }
+}
+
+TEST_F(MetadataConfigTest, NamespaceOptionsCannotAffectHostMode) {
+  ::cilium::BpfMetadata config{};
+  config.set_upstream_socket_mark(0x222);
+  EXPECT_THROW_WITH_MESSAGE(
+      initialize(config), EnvoyException,
+      "cilium.bpf_metadata: workload configuration requires network_namespace");
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceIngressPreservesPolicyMetadataAndExplicitMark) {
+  const auto config = namespaceConfig();
+  initialize(config);
+
+  auto metadata = config_->extractSocketMetadata(socket_);
+  ASSERT_TRUE(metadata);
+  EXPECT_EQ(metadata->pod_ip_, "10.2.2.2");
+  EXPECT_EQ(metadata->source_identity_, 111);
+  EXPECT_EQ(metadata->mark_, 0x222);
+  EXPECT_EQ(metadata->port_, 80);
+  EXPECT_EQ(metadata->original_dest_address_, original_dst_address);
+  const auto policy = metadata->buildCiliumPolicyFilterState();
+  EXPECT_TRUE(policy->ingress_);
+  EXPECT_EQ(policy->getPolicy().getEndpointID(), 4096);
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceEgressUsesEndpointIdentityAndResolvesRemotePolicy) {
+  const auto config = namespaceConfig(false);
+  host_map_config = R"EOF(version_info: "1"
+resources:
+- "@type": type.googleapis.com/cilium.NetworkPolicyHosts
+  policy: 222
+  host_addresses: [ "10.2.2.2" ]
+)EOF";
+  initialize(config);
+
+  auto metadata = config_->extractSocketMetadata(socket_);
+  ASSERT_TRUE(metadata);
+  EXPECT_EQ(metadata->pod_ip_, "10.1.1.1");
+  EXPECT_EQ(metadata->source_identity_, 111);
+  EXPECT_EQ(metadata->mark_, 0x222);
+  EXPECT_EQ(metadata->port_, 80);
+  EXPECT_EQ(config_->resolvePolicyId(original_dst_address->ip()), 222);
+  const auto policy = metadata->buildCiliumPolicyFilterState();
+  EXPECT_FALSE(policy->ingress_);
+  EXPECT_EQ(policy->getPolicy().getEndpointID(), 2048);
+}
+
+TEST_F(NamespaceMetadataConfigTest,
+       NamespaceEgressRestoresNatOriginalDestinationBeforePolicyLookup) {
+  const auto config = namespaceConfig(false);
+  initialize(config);
+
+  ON_CALL(io_handle_, localAddress())
+      .WillByDefault(testing::Return(StatusOr<Network::Address::InstanceConstSharedPtr>(
+          std::make_shared<Network::Address::Ipv4Instance>("10.1.1.1", 15002))));
+  const auto option = ENVOY_SOCKET_SO_ORIGINAL_DST;
+  EXPECT_CALL(socket_, getSocketOption(option.level(), option.option(), _, _))
+      .WillOnce(Invoke([](int, int, void* value, socklen_t* length) {
+        memcpy(value, original_dst_address->sockAddr(), original_dst_address->sockAddrLen());
+        *length = original_dst_address->sockAddrLen();
+        return Api::SysCallIntResult{0, 0};
+      }));
+
+  auto metadata = config_->extractSocketMetadata(socket_);
+  ASSERT_TRUE(metadata);
+  EXPECT_EQ(metadata->pod_ip_, "10.1.1.1");
+  EXPECT_EQ(metadata->port_, 80);
+  EXPECT_EQ(*metadata->original_dest_address_, *original_dst_address);
+  EXPECT_EQ(config_->resolvePolicyId(metadata->original_dest_address_->ip()), 222);
+  metadata->configureOriginalDstAddress(socket_);
+  EXPECT_EQ(*socket_.connectionInfoProvider().localAddress(), *original_dst_address);
+  EXPECT_TRUE(socket_.connectionInfoProvider().localAddressRestored());
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceRejectsUnknownPeerInsteadOfDefaultingToWorld) {
+  const auto config = namespaceConfig();
+  remote_address_ = std::make_shared<Network::Address::Ipv4Instance>("203.0.113.1", 12345);
+  initialize(config);
+  EXPECT_FALSE(config_->extractSocketMetadata(socket_));
+
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  ON_CALL(callbacks, socket()).WillByDefault(ReturnRef(socket_));
+  EXPECT_CALL(socket_, close()).Times(1);
+  BpfMetadata::Instance filter(config_);
+  EXPECT_EQ(filter.onAccept(callbacks), Network::FilterStatus::StopIteration);
+  EXPECT_TRUE(options_->empty());
+  EXPECT_EQ(callbacks.filterState().getDataReadOnly<Router::StringAccessorImpl>(
+                "envoy.network.upstream_bind_override.network_namespace"),
+            nullptr);
+  EXPECT_EQ(callbacks.filterState().getDataReadOnly<CiliumPolicyFilterState>(
+                CiliumPolicyFilterState::key()),
+            nullptr);
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceRejectsUnknownEgressDestination) {
+  auto config = namespaceConfig(false);
+  host_map_config = R"EOF(version_info: "1"
+resources:
+- "@type": type.googleapis.com/cilium.NetworkPolicyHosts
+  policy: 111
+  host_addresses: [ "10.1.1.1" ]
+)EOF";
+  initialize(config);
+  EXPECT_EQ(config_->resolvePolicyId(original_dst_address->ip()), 0);
+  EXPECT_FALSE(config_->extractSocketMetadata(socket_));
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceRejectsMismatchedLocalEndpoint) {
+  auto config = namespaceConfig();
+  config.set_workload_ip("10.2.2.3");
+  initialize(config);
+  EXPECT_FALSE(config_->extractSocketMetadata(socket_));
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceRejectsMismatchedEgressEndpoint) {
+  auto config = namespaceConfig(false);
+  config.set_workload_ip("10.1.1.2");
+  initialize(config);
+  EXPECT_FALSE(config_->extractSocketMetadata(socket_));
 }
 
 TEST_F(MetadataConfigTest, InvalidL7lbConfig) {
@@ -695,6 +915,94 @@ TEST_F(MetadataConfigTest, RestoreLocalAddress) {
 
   EXPECT_EQ(socket_.connectionInfoProvider().localAddress(), original_dst_address);
   EXPECT_TRUE(socket_.connectionInfoProvider().localAddressRestored());
+}
+
+TEST_F(NamespaceMetadataConfigTest, NamespaceTproxyMarksUnchangedOriginalDestinationRestored) {
+  auto config = namespaceConfig();
+  config.set_upstream_socket_mark(0x400);
+  local_address_ = original_dst_address;
+  initialize(config);
+
+  ASSERT_EQ(*socket_.connectionInfoProvider().localAddress(), *original_dst_address);
+  ASSERT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  ON_CALL(callbacks, socket()).WillByDefault(ReturnRef(socket_));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(
+                           testing::ElementsAre("cilium-inpod-tcp")));
+  BpfMetadata::Instance filter(config_);
+  EXPECT_EQ(filter.onAccept(callbacks), Network::FilterStatus::Continue);
+  EXPECT_EQ(*socket_.connectionInfoProvider().localAddress(), *original_dst_address);
+  EXPECT_TRUE(socket_.connectionInfoProvider().localAddressRestored());
+  const auto* policy_state = callbacks.filterState().getDataReadOnly<CiliumPolicyFilterState>(
+      CiliumPolicyFilterState::key());
+  ASSERT_NE(policy_state, nullptr);
+  EXPECT_EQ(policy_state->source_identity_, 111);
+  EXPECT_EQ(policy_state->pod_ip_, "10.2.2.2");
+  EXPECT_EQ(policy_state->port_, 80);
+  EXPECT_TRUE(policy_state->ingress_);
+  EXPECT_TRUE(policy_state->inpod_tcp_);
+  size_t namespace_options = 0;
+  for (const auto& option : *options_) {
+    if (dynamic_cast<const NetnsSocketOption*>(option.get()) != nullptr) {
+      ++namespace_options;
+    }
+    EXPECT_EQ(dynamic_cast<const CiliumMarkSocketOption*>(option.get()), nullptr);
+  }
+  EXPECT_EQ(namespace_options, 1);
+  EXPECT_EQ(callbacks.filterState().getDataReadOnly<Router::StringAccessorImpl>(
+                "envoy.network.upstream_bind_override.network_namespace"),
+            nullptr);
+}
+
+TEST_F(MetadataConfigTest, LegacyEqualDestinationIsNotMarkedRestored) {
+  ::cilium::BpfMetadata config{};
+  local_address_ = original_dst_address;
+  initialize(config);
+
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  ON_CALL(callbacks, socket()).WillByDefault(ReturnRef(socket_));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  BpfMetadata::Instance filter(config_);
+  EXPECT_EQ(filter.onAccept(callbacks), Network::FilterStatus::Continue);
+  EXPECT_EQ(*socket_.connectionInfoProvider().localAddress(), *original_dst_address);
+  EXPECT_FALSE(socket_.connectionInfoProvider().localAddressRestored());
+}
+
+TEST_F(NamespaceMetadataConfigTest, PolicySelectsHttpNotRawTcp) {
+  policy_config = R"EOF(version_info: "1"
+resources:
+- "@type": type.googleapis.com/cilium.NetworkPolicy
+  endpoint_ips: [ "10.2.2.2" ]
+  endpoint_id: 4096
+  ingress_per_port_policies:
+  - port: 80
+    rules:
+    - remote_policies: [ 111 ]
+      http_rules:
+        http_rules: [ {} ]
+)EOF";
+  initialize(namespaceConfig());
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  ON_CALL(callbacks, socket()).WillByDefault(ReturnRef(socket_));
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(
+                           testing::ElementsAre("cilium-inpod-http")));
+  BpfMetadata::Instance filter(config_);
+  EXPECT_EQ(filter.onAccept(callbacks), Network::FilterStatus::Continue);
+  const auto* state = callbacks.filterState().getDataReadOnly<CiliumPolicyFilterState>(
+      CiliumPolicyFilterState::key());
+  ASSERT_NE(state, nullptr);
+  EXPECT_FALSE(state->inpod_tcp_);
+}
+
+TEST_F(NamespaceMetadataConfigTest, MissingPolicyCannotSelectRawTcp) {
+  policy_config = "version_info: \"1\"\nresources: []\n";
+  initialize(namespaceConfig());
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  ON_CALL(callbacks, socket()).WillByDefault(ReturnRef(socket_));
+  EXPECT_CALL(socket_, close()).Times(1);
+  EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
+  BpfMetadata::Instance filter(config_);
+  EXPECT_EQ(filter.onAccept(callbacks), Network::FilterStatus::StopIteration);
 }
 
 } // namespace

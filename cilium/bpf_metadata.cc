@@ -1,6 +1,7 @@
 #include "cilium/bpf_metadata.h"
 
 #include <fmt/format.h>
+#include <linux/limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
@@ -49,6 +50,7 @@
 #include "cilium/policy_id.h"
 #include "cilium/socket_option_cilium_mark.h"
 #include "cilium/socket_option_ip_transparent.h"
+#include "cilium/socket_option_netns.h"
 
 namespace Envoy {
 namespace Server {
@@ -78,7 +80,13 @@ public:
     // For the listener socket, the BPF datapath is only interested
     // in whether the proxy is ingress, egress, or if there is no proxy at all.
     uint32_t mark = (config->is_ingress_) ? 0x0A00 : 0x0B00;
-    options->push_back(std::make_shared<Cilium::CiliumMarkSocketOption>(mark));
+    if (config->network_namespace_.empty()) {
+      options->push_back(std::make_shared<Cilium::CiliumMarkSocketOption>(mark));
+    } else {
+      options->push_back(std::make_shared<Cilium::NetnsSocketOption>(
+          config->network_namespace_, config->listener_socket_mark_, config->workload_identity_,
+          true));
+    }
 
     options->push_back(std::make_shared<Cilium::IpTransparentSocketOption>());
 
@@ -126,6 +134,10 @@ public:
         MessageUtil::downcastAndValidate<const ::cilium::BpfMetadata&>(
             proto_config, context.messageValidationVisitor()),
         context);
+
+    if (!config->network_namespace_.empty()) {
+      throw EnvoyException("cilium.bpf_metadata: namespace mode only supports TCP");
+    }
 
     // Set the SO_MARK (Cilium Mark), IP_TRANSPARENT & SO_REUSEADDR for the listen socket.
     std::shared_ptr<Envoy::Network::Socket::Options> options =
@@ -216,7 +228,28 @@ Config::Config(const ::cilium::BpfMetadata& config,
           PROTOBUF_GET_MS_OR_DEFAULT(config, cache_entry_ttl, DEFAULT_CACHE_ENTRY_TTL_MS)),
       random_(context.serverFactoryContext().api().randomGenerator()),
       config_source_(config.has_cilium_config_source() ? config.cilium_config_source()
-                                                       : Cilium::CILIUM_XDS_API_CONFIG) {
+                                                       : Cilium::CILIUM_XDS_API_CONFIG),
+      network_namespace_(config.network_namespace()),
+      workload_address_(Network::Utility::parseInternetAddressNoThrow(config.workload_ip())),
+      workload_identity_(config.workload_identity()),
+      upstream_socket_mark_(config.upstream_socket_mark()),
+      listener_socket_mark_(config.listener_socket_mark()) {
+  if (!network_namespace_.empty()) {
+    if (network_namespace_.front() != '/' || network_namespace_.size() >= PATH_MAX ||
+        network_namespace_.find('\0') != std::string::npos || !workload_address_ ||
+        workload_identity_ == 0 || !config.has_upstream_socket_mark() ||
+        !config.has_listener_socket_mark() || is_l7lb_ || use_original_source_address_ ||
+        !config.ipv4_source_address().empty() || !config.ipv6_source_address().empty() ||
+        (!config.use_nphds() && config.bpf_root().empty())) {
+      throw EnvoyException(
+          "cilium.bpf_metadata: namespace mode requires an absolute namespace path, "
+          "workload IP/identity, explicit socket marks and an identity/policy "
+          "source; L7LB and configured source binding are not supported");
+    }
+  } else if (!config.workload_ip().empty() || workload_identity_ != 0 ||
+             config.has_upstream_socket_mark() || config.has_listener_socket_mark()) {
+    throw EnvoyException("cilium.bpf_metadata: workload configuration requires network_namespace");
+  }
   // Aggregated Delta xDS is not yet supported, override if present.
   // This is needed for upgrade/downgrade compatibility.
   if (config_source_.config_source_specifier_case() ==
@@ -327,7 +360,7 @@ uint32_t Config::resolvePolicyId(const Network::Address::Ip* ip) const {
   }
 
   // default destination identity to the world if needed
-  if (id == 0) {
+  if (id == 0 && network_namespace_.empty()) {
     id = Cilium::ID::WORLD;
     ENVOY_LOG(trace, "bpf_metadata: Identity for IP defaults to WORLD", ip->addressAsString());
   }
@@ -416,8 +449,14 @@ Config::extractSocketMetadata(Network::ConnectionSocket& socket) {
   // cases, while L7LB listener is expected to choose a different destination address.
   // The family (IPv4/IPv6) of this address is used to select the upstream source address when
   // original source address is not used.
-  const auto dst_address = THROW_OR_RETURN_VALUE(socket.ioHandle().localAddress(),
-                                                 Network::Address::InstanceConstSharedPtr);
+  auto dst_address = THROW_OR_RETURN_VALUE(socket.ioHandle().localAddress(),
+                                           Network::Address::InstanceConstSharedPtr);
+  if (!network_namespace_.empty()) {
+    // NAT REDIRECT changes getsockname(), while TPROXY keeps the original destination.
+    if (auto original_dst = Network::Utility::getOriginalDst(socket)) {
+      dst_address = std::move(original_dst);
+    }
+  }
   const auto dip = dst_address->ip();
   auto sni = socket.requestedServerName();
 
@@ -448,6 +487,19 @@ Config::extractSocketMetadata(Network::ConnectionSocket& socket) {
 
   // Resolve the destination security ID for egress traffic
   uint32_t destination_identity = is_ingress_ ? 0 : resolvePolicyId(dip);
+
+  if (!network_namespace_.empty()) {
+    const auto* local = is_ingress_ ? dip : sip;
+    if (local->addressAsString() != workload_address_->ip()->addressAsString() ||
+        (is_ingress_ ? source_identity : destination_identity) == 0) {
+      ENVOY_LOG(warn,
+                "cilium.bpf_metadata: namespace endpoint mismatch or unresolved peer identity");
+      return std::nullopt;
+    }
+    if (!is_ingress_) {
+      source_identity = workload_identity_;
+    }
+  }
 
   // ingress_source_identity is non-zero when the egress path l7 LB should also enforce
   // the ingress path policy using the original source identity.
@@ -549,7 +601,9 @@ Config::extractSocketMetadata(Network::ConnectionSocket& socket) {
   // Cilium filters.
   uint32_t mark = 0;
 
-  if (is_l7lb_ && use_original_source_address_ /* E/W L7LB */) {
+  if (!network_namespace_.empty()) {
+    mark = upstream_socket_mark_;
+  } else if (is_l7lb_ && use_original_source_address_ /* E/W L7LB */) {
     // Mark with source endpoint ID for east/west l7 LB. This causes the upstream packets to be
     // processed by the the source endpoint's policy enforcement in the datapath.
     mark = 0x0900 | policy->getEndpointID() << 16;
@@ -582,17 +636,51 @@ Network::FilterStatus Instance::onAccept(Network::ListenerFilterCallbacks& cb) {
   // Cilium socket option is not set if this fails, which causes 500 response from our l7policy
   // filter. Our integration tests depend on this.
   auto socket_metadata = config_->extractSocketMetadata(socket);
+  if (!socket_metadata && !config_->network_namespace_.empty()) {
+    cb.socket().close();
+    return Network::FilterStatus::StopIteration;
+  }
   if (socket_metadata) {
+    if (!config_->network_namespace_.empty()) {
+      socket_options->push_back(std::make_shared<NetnsSocketOption>(config_->network_namespace_,
+                                                                    config_->upstream_socket_mark_,
+                                                                    config_->workload_identity_));
+    }
 
     // Setting proxy lib application protocol on downstream socket
     socket_metadata->configureProxyLibApplicationProtocol(socket);
 
+    bool inpod_tcp = false;
+    if (!config_->network_namespace_.empty()) {
+      const auto& policy = config_->getPolicy(socket_metadata->pod_ip_);
+      const auto remote = config_->is_ingress_ ? socket_metadata->source_identity_
+                                               : config_->resolvePolicyId(
+                                                     socket_metadata->original_dest_address_->ip());
+      const auto port_policy = policy.findPortPolicy(config_->is_ingress_, socket_metadata->port_);
+      if (!socket_metadata->proxylib_l7_proto_.empty() ||
+          !port_policy.allowed(socket_metadata->proxy_id_, remote, socket_metadata->sni_)) {
+        ENVOY_LOG(warn, "cilium.bpf_metadata: in-pod connection denied or unsupported L7 parser");
+        socket.close();
+        return Network::FilterStatus::StopIteration;
+      }
+      // Replace client ALPN: application bytes must not choose a policy-bypassing chain.
+      inpod_tcp = !port_policy.requiresHttp(socket_metadata->proxy_id_, remote, socket_metadata->sni_);
+      socket.setRequestedApplicationProtocols(
+          {inpod_tcp ? "cilium-inpod-tcp" : "cilium-inpod-http"});
+    }
+
     // Restoring original destination address on downstream socket
     socket_metadata->configureOriginalDstAddress(socket);
+    if (!config_->network_namespace_.empty() && socket_metadata->original_dest_address_ &&
+        !socket.connectionInfoProvider().localAddressRestored()) {
+      // TPROXY can already expose the original address, but ORIGINAL_DST still needs this flag.
+      socket.connectionInfoProvider().restoreLocalAddress(socket_metadata->original_dest_address_);
+    }
 
     // Make Cilium Policy data available to filters and upstream connection (Cilium TLS Wrapper) as
     // filter state.
     const auto policy_fs = socket_metadata->buildCiliumPolicyFilterState();
+    policy_fs->inpod_tcp_ = inpod_tcp;
     cb.filterState().setData(
         Cilium::CiliumPolicyFilterState::key(), policy_fs,
         StreamInfo::FilterState::LifeSpan::Connection,
@@ -608,7 +696,7 @@ Network::FilterStatus Instance::onAccept(Network::ListenerFilterCallbacks& cb) {
     socket_options->push_back(
         socket_metadata->buildSourceAddressSocketOption(config_->so_linger_, dest_fs, policy_fs));
 
-    if (config_->addPrivilegedSocketOptions()) {
+    if (config_->addPrivilegedSocketOptions() && config_->network_namespace_.empty()) {
       // adding SO_MARK (Cilium mark) on the upstream socket
       socket_options->push_back(socket_metadata->buildCiliumMarkSocketOption());
     }

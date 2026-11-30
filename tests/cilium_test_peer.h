@@ -18,6 +18,16 @@ class CiliumTestPeer {
 public:
   using SubscriptionFactory = ManagedGrpcSubscription::SubscriptionFactoryForTest;
 
+  static void setConfigSource(ManagedGrpcSubscription& target,
+                              const envoy::config::core::v3::ConfigSource& config_source) {
+    target.config_source_ = target.desired_config_source_ = config_source;
+  }
+
+  static void setConfigSource(NetworkPolicyMap& target,
+                              const envoy::config::core::v3::ConfigSource& config_source) {
+    setConfigSource(target.managedSubscription(), config_source);
+  }
+
   static void setSubscription(ManagedGrpcSubscription& target,
                               std::unique_ptr<Config::Subscription>&& subscription) {
     target.subscription_ = std::move(subscription);

@@ -255,6 +255,26 @@ ARCH=amd64 NO_ARCHIVE=1 NO_CACHE=1 make docker-tests-archive
 ```
 
 
+## Experimental starter-delegated workload sockets
+
+The workload-namespace POC uses the normal `cilium-envoy-starter` launcher.
+Envoy drops its capabilities as upstream does; the starter retains namespace
+entry and privileged socket operations. Do not set `CILIUM_ENVOY_NATIVE_NETNS`
+or configure a custom listener manager or upstream namespace bind selector.
+
+The downstream Envoy socket-creation patch lets a Cilium socket option supply
+an FD before event registration. The starter enters the configured namespace,
+creates a nonblocking TCP socket with the requested mark, restores its original
+namespace, and returns the FD over its existing SCM_RIGHTS protocol. Failed
+delegation must not fall back to a host-namespace socket.
+
+The agent supplies matching listener namespace paths and `cilium.BpfMetadata`
+workload IP, identity and explicit socket marks. Namespace, identity and mark
+separate upstream pools. NPDS/NPHDS select HTTP policy or ordinary TCP forwarding.
+Namespace paths are trusted agent configuration and must remain pinned while
+listeners and pools use them. This POC supports the normal epoll TCP path;
+hot restart, io_uring, MPTCP and original-source binding are outside its scope.
+
 ## Updating generated API
 
 [Cilium project](https://github.com/cilium/cilium) vendors Cilium extensions from this repository. To update

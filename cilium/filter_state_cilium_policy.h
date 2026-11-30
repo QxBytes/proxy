@@ -87,6 +87,7 @@ public:
   uint32_t source_identity_;
   bool ingress_;
   bool is_l7lb_;
+  bool inpod_tcp_ = false;
   uint16_t port_;
   std::string pod_ip_;
   std::string ingress_policy_name_;

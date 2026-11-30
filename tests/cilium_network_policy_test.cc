@@ -290,6 +290,72 @@ TEST_F(CiliumNetworkPolicyTest, SimplePolicyUpdate) {
   EXPECT_FALSE(validate("10.1.2.3", "")); // Policy not found
 }
 
+TEST_F(CiliumNetworkPolicyTest, InPodHttpDispatchUsesPeerPortAndPrecedence) {
+  updateFromYaml(R"EOF(version_info: "1"
+resources:
+- "@type": type.googleapis.com/cilium.NetworkPolicy
+  endpoint_ips: [ "10.1.2.3" ]
+  endpoint_id: 42
+  ingress_per_port_policies:
+  - port: 8080
+    rules:
+    - remote_policies: [ 43 ]
+    - remote_policies: [ 42, 44 ]
+      http_rules:
+        http_rules:
+        - headers:
+          - name: ":path"
+            exact_match: "/allowed"
+    - remote_policies: [ 44 ]
+      deny: true
+  - port: 9090
+    rules:
+    - remote_policies: [ 42, 43 ]
+      http_rules:
+        http_rules: [ {} ]
+    - remote_policies: [ 43 ]
+      precedence: 100
+  - port: 7070
+    rules:
+    - remote_policies: [ 42 ]
+      proxy_id: 99
+      http_rules:
+        http_rules: [ {} ]
+  - port: 6060
+    rules:
+    - remote_policies: [ 42 ]
+      precedence: 1001
+      pass_precedence: 1000
+    - remote_policies: [ 42, 43 ]
+      precedence: 1000
+      http_rules:
+        http_rules: [ {} ]
+    - remote_policies: [ 42 ]
+  egress_per_port_policies:
+  - port: 0
+)EOF");
+  const auto& policy = policy_map_->getPolicyInstance("10.1.2.3", false);
+  const auto mixed = policy.findPortPolicy(true, 8080);
+  EXPECT_TRUE(mixed.requiresHttp(42, 42, ""));
+  EXPECT_FALSE(mixed.requiresHttp(42, 43, ""));
+  EXPECT_TRUE(mixed.allowed(42, 43, ""));
+  EXPECT_FALSE(mixed.requiresHttp(42, 44, ""));
+  EXPECT_FALSE(mixed.allowed(42, 44, ""));
+  EXPECT_FALSE(mixed.allowed(42, 999, ""));
+  EXPECT_TRUE(policy.findPortPolicy(true, 9090).requiresHttp(42, 42, ""));
+  EXPECT_FALSE(policy.findPortPolicy(true, 9090).requiresHttp(42, 43, ""));
+  EXPECT_FALSE(policy.findPortPolicy(true, 7070).requiresHttp(42, 42, ""));
+  EXPECT_TRUE(policy.findPortPolicy(true, 7070).requiresHttp(99, 42, ""));
+  EXPECT_FALSE(policy.findPortPolicy(true, 6060).requiresHttp(42, 42, ""));
+  EXPECT_TRUE(policy.findPortPolicy(true, 6060).requiresHttp(42, 43, ""));
+  EXPECT_FALSE(policy.findPortPolicy(true, 1234).allowed(42, 42, ""));
+  EXPECT_FALSE(policy.findPortPolicy(false, 8080).requiresHttp(42, 42, ""));
+  EXPECT_TRUE(policy.findPortPolicy(false, 8080).allowed(42, 42, ""));
+  const auto missing = policy_map_->getPolicyInstance("10.1.2.4", false).findPortPolicy(true, 8080);
+  EXPECT_FALSE(missing.allowed(42, 42, ""));
+  EXPECT_FALSE(missing.requiresHttp(42, 42, ""));
+}
+
 TEST_F(CiliumNetworkPolicyTest, OverlappingPortRange) {
   EXPECT_NO_THROW(updateFromYaml(R"EOF(version_info: "1"
 resources:

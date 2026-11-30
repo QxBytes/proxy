@@ -158,7 +158,26 @@ envoy_cc_test(
     deps = [
         ":bpf_metadata_lib",
         "@envoy//envoy/network:filter_interface",
+        "@envoy//source/common/config:utility_lib",
+        "@envoy//source/common/protobuf:message_validator_lib",
+        "@envoy//source/common/router:string_accessor_lib",
         "@envoy//test/mocks/server:listener_factory_context_mocks",
+    ],
+)
+
+envoy_cc_test(
+    name = "delegated_netns_socket_test",
+    srcs = ["delegated_netns_socket_test.cc"],
+    deps = [
+        "//cilium:socket_option_lib",
+        "@envoy//source/common/listener_manager:listener_manager_lib",
+        "@envoy//source/common/network:connection_lib",
+        "@envoy//source/common/network:connection_socket_lib",
+        "@envoy//source/common/network:raw_buffer_socket_lib",
+        "@envoy//source/common/network:utility_lib",
+        "@envoy//test/mocks/network:connection_mocks",
+        "@envoy//test/mocks/server:instance_mocks",
+        "@envoy//test/test_common:utility_lib",
     ],
 )
 

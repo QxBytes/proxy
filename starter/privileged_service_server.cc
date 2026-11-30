@@ -5,6 +5,8 @@
 #include "starter/privileged_service_server.h"
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <sched.h>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -114,6 +116,51 @@ void ProtocolServer::serve() {
       rc = ::syscall(__NR_setsockopt, fd_in, msg.setsockopt_req.level_, msg.setsockopt_req.optname_,
                      &msg.setsockopt_req.optval_, sizeof(msg.setsockopt_req.optval_));
       break;
+    case TypeNetnsSocketRequest: {
+      const auto& req = msg.netns_socket_req;
+      const size_t path_len = msg_len > sizeof(req) ? msg_len - sizeof(req) : 0;
+      if (path_len == 0 || path_len >= PATH_MAX || req.path_[0] != '/' ||
+          memchr(req.path_, '\0', path_len) != nullptr ||
+          (req.domain_ != AF_INET && req.domain_ != AF_INET6) || fd_in != -1) {
+        rc = -1;
+        errno = EINVAL;
+        break;
+      }
+      msg.netns_socket_req.path_[path_len] = '\0';
+      const int original = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+      if (original == -1) {
+        rc = -1;
+        break;
+      }
+      const int target = ::open(req.path_, O_RDONLY | O_CLOEXEC);
+      if (target == -1) {
+        const int error = errno;
+        ::close(original);
+        rc = -1;
+        errno = error;
+        break;
+      }
+      rc = ::setns(target, CLONE_NEWNET);
+      int error = errno;
+      if (rc == 0) {
+        fd_out = rc = ::socket(req.domain_, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (rc != -1 &&
+            ::setsockopt(fd_out, SOL_SOCKET, SO_MARK, &req.mark_, sizeof(req.mark_)) == -1) {
+          error = errno;
+          ::close(fd_out);
+          fd_out = rc = -1;
+        } else {
+          error = errno;
+        }
+        // Never service another request in a workload namespace.
+        RELEASE_ASSERT(::setns(original, CLONE_NEWNET) == 0,
+                       "failed restoring privileged service network namespace");
+      }
+      ::close(target);
+      ::close(original);
+      errno = error;
+      break;
+    }
     default:
       fprintf(stderr, "Unexpected privileged call type: %d\n", msg.hdr.msg_type_);
       rc = -1;

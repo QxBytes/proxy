@@ -1316,6 +1316,18 @@ public:
         true, [&](const auto& rule) { return rule.useProxylib(proxy_id, remote_id, l7_proto); });
   }
 
+  bool requiresHttp(uint16_t proxy_id, uint32_t remote_id, absl::string_view sni) const {
+    bool http = false;
+    const auto verdict = forEachRule(false, [&](const auto& rule) {
+      const auto match = rule.getVerdict(proxy_id, remote_id, sni);
+      if (match == RuleVerdict::Allow && rule.hasHttpRules()) {
+        http = true;
+      }
+      return match;
+    });
+    return verdict == RuleVerdict::Allow && http;
+  }
+
   RuleVerdict getVerdict(uint16_t proxy_id, uint32_t remote_id,
                          const envoy::config::core::v3::Metadata& metadata) const {
     auto verdict = forEachRule(
@@ -1426,6 +1438,10 @@ const PortNetworkPolicyRules* findPortRules(const PolicySnapshot& map, uint16_t 
 PortPolicy::PortPolicy(const PolicySnapshot& map, uint16_t port)
     : port_rules_(findPortRules(map, port)),
       has_http_rules_(port_rules_ && port_rules_->hasHttpRules()) {}
+
+bool PortPolicy::requiresHttp(uint16_t proxy_id, uint32_t remote_id, absl::string_view sni) const {
+  return port_rules_ && port_rules_->requiresHttp(proxy_id, remote_id, sni);
+}
 
 bool PortPolicy::useProxylib(uint16_t proxy_id, uint32_t remote_id, std::string& l7_proto) const {
   if (port_rules_) {

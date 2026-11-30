@@ -5,6 +5,7 @@
 #include "cilium/privileged_service_client.h"
 
 #include <asm-generic/socket.h>
+#include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
 #include <sys/socket.h>
@@ -235,6 +236,33 @@ Envoy::Api::SysCallIntResult ProtocolClient::setsockopt(int sockfd, int level, i
   ssize_t size = transact(req.hdr_, sizeof(req), nullptr, 0, &sockfd, resp);
   RELEASE_ASSERT(size == ssize_t(sizeof(resp)), "invalid received response size");
   return Envoy::Api::SysCallIntResult{resp.return_value_, resp.errno_};
+}
+
+Envoy::Api::SysCallIntResult ProtocolClient::socketInNamespace(const std::string& path, int domain,
+                                                             uint32_t mark) {
+  if (!haveCiliumPrivilegedService()) {
+    return {-1, EPERM};
+  }
+  if (path.empty() || path.size() >= PATH_MAX || path.front() != '/' ||
+      path.find('\0') != std::string::npos) {
+    return {-1, EINVAL};
+  }
+  NetnsSocketRequest req(domain, mark);
+  Response resp;
+  int fd = -1;
+  const ssize_t size = transact(req.hdr_, sizeof(req), path.data(), path.size(), &fd, resp);
+  RELEASE_ASSERT(size == ssize_t(sizeof(resp)), "invalid namespace socket response size");
+  if (resp.return_value_ == INT_MAX) {
+    RELEASE_ASSERT(fd != -1, "namespace socket response missing fd");
+    // SCM_RIGHTS does not preserve the sender's close-on-exec flag.
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
+      const int error = errno;
+      ::close(fd);
+      return {-1, error};
+    }
+    resp.return_value_ = fd;
+  }
+  return {resp.return_value_, resp.errno_};
 }
 
 } // namespace PrivilegedService

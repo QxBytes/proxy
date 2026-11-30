@@ -245,6 +245,23 @@ Network::FilterStatus Instance::onData(Buffer::Instance& data, bool end_stream) 
                  end_stream);
   const char* reason;
 
+  const auto current_policy =
+      conn.streamInfo().filterState()->getDataReadOnly<Cilium::CiliumPolicyFilterState>(
+          Cilium::CiliumPolicyFilterState::key());
+  if (current_policy && current_policy->inpod_tcp_) {
+    const auto port_policy = current_policy->getPolicy().findPortPolicy(
+        current_policy->ingress_, destination_port_);
+    std::string updated_proto;
+    port_policy.useProxylib(current_policy->proxy_id_, remote_id_, updated_proto);
+    if (!port_policy.allowed(current_policy->proxy_id_, remote_id_, current_policy->sni_) ||
+        !updated_proto.empty() ||
+        port_policy.requiresHttp(current_policy->proxy_id_, remote_id_, current_policy->sni_)) {
+      config_->log(log_entry_, ::cilium::EntryType::Denied);
+      conn.close(Network::ConnectionCloseType::NoFlush, "in-pod TCP policy changed");
+      return Network::FilterStatus::StopIteration;
+    }
+  }
+
   if (!l7proto_.empty()) {
     const auto& metadata = conn.streamInfo().dynamicMetadata();
     const auto& filter_metadata = metadata.filter_metadata();

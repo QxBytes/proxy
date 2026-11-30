@@ -30,6 +30,7 @@ endif
 
 BAZEL_TEST_OPTS ?= --jobs=HOST_RAM*.0002 --test_timeout=100 --local_test_jobs=1 --flaky_test_attempts=3
 BAZEL_TEST_OPTS += --test_output=errors
+BAZEL_TEST_TARGETS ?= //tests/... @envoy//test/integration:tcp_proxy_integration_test
 
 BUILDARCH := $(subst aarch64,arm64,$(subst x86_64,amd64,$(shell uname -m)))
 # Default for the host architecture
@@ -170,14 +171,14 @@ clean: force
 .PHONY: envoy-test-deps
 envoy-test-deps: SOURCE_VERSION
 	@$(ECHO_BAZEL)
-	$(BAZEL) $(BAZEL_OPTS) build $(BAZEL_BUILD_OPTS) $(BAZEL_TEST_OPTS) //tests/... @envoy//test/integration:tcp_proxy_integration_test $(BAZEL_FILTER)
+	$(BAZEL) $(BAZEL_OPTS) build $(BAZEL_BUILD_OPTS) $(BAZEL_TEST_OPTS) $(BAZEL_TEST_TARGETS) $(BAZEL_FILTER)
 
 .PHONY: envoy-tests
 envoy-tests: SOURCE_VERSION
 	@$(ECHO_BAZEL)
 	# Upstream tcp_proxy_integration_test included to validate that our custom patches
 	# didn't break anything
-	$(BAZEL) $(BAZEL_OPTS) test $(BAZEL_BUILD_OPTS) $(BAZEL_TEST_OPTS) //tests/... @envoy//test/integration:tcp_proxy_integration_test $(BAZEL_FILTER)
+	$(BAZEL) $(BAZEL_OPTS) test $(BAZEL_BUILD_OPTS) $(BAZEL_TEST_OPTS) $(BAZEL_TEST_TARGETS) $(BAZEL_FILTER)
 
 .PHONY: envoy-asan-tests
 envoy-asan-tests:

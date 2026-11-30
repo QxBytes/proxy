@@ -92,5 +92,25 @@ TEST(CiliumNetworkFilterTest, MissingMetadataNamespaceDoesNotCrash) {
             "test.l7");
 }
 
+TEST(CiliumNetworkFilterTest, InPodTcpStopsForwardingWhenPolicyIsUnavailable) {
+  NiceMock<Server::Configuration::MockListenerFactoryContext> context;
+  ::cilium::NetworkFilter proto_config;
+  auto config = std::make_shared<Filter::CiliumL3::Config>(proto_config, context);
+  Filter::CiliumL3::Instance instance(config);
+  NiceMock<TestReadFilterCallbacks> callbacks;
+  auto state = std::make_shared<Cilium::CiliumPolicyFilterState>(
+      0, 456, false, false, 80, std::string("pod"), std::string(""),
+      std::make_shared<DenyAllPolicyResolver>(), 7, "");
+  state->inpod_tcp_ = true;
+  callbacks.connection_.stream_info_.filter_state_->setData(
+      Cilium::CiliumPolicyFilterState::key(), state,
+      StreamInfo::FilterState::LifeSpan::Connection);
+  instance.initializeReadFilterCallbacks(callbacks);
+  EXPECT_CALL(callbacks.connection_,
+              close(Network::ConnectionCloseType::NoFlush, testing::_)).Times(1);
+  Buffer::OwnedImpl data("must not reach upstream");
+  EXPECT_EQ(instance.onData(data, false), Network::FilterStatus::StopIteration);
+}
+
 } // namespace
 } // namespace Envoy
